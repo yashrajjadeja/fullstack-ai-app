@@ -50,8 +50,8 @@ docker compose up --build
 - Frontend → Vercel (set VITE_API_URL)
 
 ## Live URLs
-- Frontend: _TODO_
-- Backend: _TODO_
+- Frontend: https://fullstack-ai-app.vercel.app
+- Backend: https://fullstack-ai-app-2iiq.onrender.com
 
 ## Screenshots
 _TODO – add screenshots here_
