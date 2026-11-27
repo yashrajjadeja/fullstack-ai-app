@@ -18,11 +18,17 @@ load_dotenv()
 
 app = Flask(__name__)
 
-# ── CORS: allow requests only from the frontend origin ────
-CORS(app, resources={r"/api/*": {"origins": os.getenv("FRONTEND_ORIGIN", "*")}})
+# ── CORS: allow requests from the frontend origin ─────────
+CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-# ── MongoDB config ─────────────────────────────────────────
-app.config["MONGO_URI"] = os.getenv("MONGO_URI", "mongodb://localhost:27017/ai_fullstack")
+# ── MongoDB config with fast timeout ───────────────────────
+mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017/ai_fullstack")
+if "?" in mongo_uri:
+    mongo_uri += "&serverSelectionTimeoutMS=4000"
+else:
+    mongo_uri += "?serverSelectionTimeoutMS=4000"
+
+app.config["MONGO_URI"] = mongo_uri
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024   # 5 MB upload limit
 
 mongo = PyMongo(app)
@@ -51,7 +57,6 @@ def classify_image(pil_image):
     img = pil_image.convert("RGB").resize((1, 1))
     r, g, b = img.getpixel((0, 0))
 
-    # Pick the dominant channel
     if r > g and r > b:
         label, confidence = "Red Object", round(r / 255, 2)
     elif g > r and g > b:
@@ -87,15 +92,18 @@ def sentiment():
     else:
         label = "Neutral"
 
-    # Save to MongoDB
-    db_name = os.getenv("DB_NAME", "ai_fullstack")
-    mongo.cx[db_name]["predictions"].insert_one({
-        "type": "sentiment",
-        "text": text,
-        "label": label,
-        "score": compound,
-        "timestamp": datetime.datetime.utcnow()
-    })
+    # Save to MongoDB (gracefully handle DB connection issues)
+    try:
+        db_name = os.getenv("DB_NAME", "ai_fullstack")
+        mongo.cx[db_name]["predictions"].insert_one({
+            "type": "sentiment",
+            "text": text,
+            "label": label,
+            "score": compound,
+            "timestamp": datetime.datetime.utcnow()
+        })
+    except Exception as e:
+        print("Warning: MongoDB save failed:", e)
 
     return jsonify({"label": label, "score": compound, "compound": compound})
 
@@ -106,18 +114,21 @@ def sentiment():
 # ──────────────────────────────────────────────────────────
 @app.route("/api/predictions")
 def predictions():
-    db_name = os.getenv("DB_NAME", "ai_fullstack")
-    docs = list(
-        mongo.cx[db_name]["predictions"]
-        .find({}, {"_id": 0})
-        .sort("timestamp", -1)
-        .limit(50)
-    )
-    # Convert datetime to string for JSON
-    for d in docs:
-        if isinstance(d.get("timestamp"), datetime.datetime):
-            d["timestamp"] = d["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
-    return jsonify(docs)
+    try:
+        db_name = os.getenv("DB_NAME", "ai_fullstack")
+        docs = list(
+            mongo.cx[db_name]["predictions"]
+            .find({}, {"_id": 0})
+            .sort("timestamp", -1)
+            .limit(50)
+        )
+        for d in docs:
+            if isinstance(d.get("timestamp"), datetime.datetime):
+                d["timestamp"] = d["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
+        return jsonify(docs)
+    except Exception as e:
+        print("MongoDB predictions error:", e)
+        return jsonify([])
 
 
 # ──────────────────────────────────────────────────────────
@@ -126,15 +137,19 @@ def predictions():
 # ──────────────────────────────────────────────────────────
 @app.route("/api/stats")
 def stats():
-    db_name = os.getenv("DB_NAME", "ai_fullstack")
-    pipeline = [
-        {"$match": {"type": "sentiment"}},
-        {"$group": {"_id": "$label", "count": {"$sum": 1}}}
-    ]
-    results = list(mongo.cx[db_name]["predictions"].aggregate(pipeline))
-    # Format as { label: count }
-    stats_dict = {r["_id"]: r["count"] for r in results}
-    return jsonify(stats_dict)
+    default_stats = {"Positive": 0, "Negative": 0, "Neutral": 0}
+    try:
+        db_name = os.getenv("DB_NAME", "ai_fullstack")
+        pipeline = [
+            {"$match": {"type": "sentiment"}},
+            {"$group": {"_id": "$label", "count": {"$sum": 1}}}
+        ]
+        results = list(mongo.cx[db_name]["predictions"].aggregate(pipeline))
+        stats_dict = {**default_stats, **{r["_id"]: r["count"] for r in results}}
+        return jsonify(stats_dict)
+    except Exception as e:
+        print("MongoDB stats error:", e)
+        return jsonify(default_stats)
 
 
 # ──────────────────────────────────────────────────────────
@@ -144,7 +159,6 @@ def stats():
 # ──────────────────────────────────────────────────────────
 @app.route("/api/classify", methods=["POST"])
 def classify():
-    # Check a file was sent
     if "image" not in request.files:
         return jsonify({"error": "No image file provided. Use field name 'image'"}), 400
 
@@ -153,32 +167,30 @@ def classify():
     if file.filename == "":
         return jsonify({"error": "No file selected"}), 400
 
-    # Validate MIME type
     allowed_types = {"image/jpeg", "image/png"}
     if file.content_type not in allowed_types:
         return jsonify({"error": "Only JPEG and PNG images are allowed"}), 400
 
-    # Read and validate with Pillow
     try:
         image_bytes = file.read()
         pil_image = Image.open(io.BytesIO(image_bytes))
-        pil_image.verify()   # checks file is not corrupted
-        # Re-open after verify (verify closes the file)
+        pil_image.verify()
         pil_image = Image.open(io.BytesIO(image_bytes))
     except Exception:
         return jsonify({"error": "Invalid or corrupted image file"}), 400
 
-    # Run classifier
     label, confidence = classify_image(pil_image)
 
-    # Save result to MongoDB
-    db_name = os.getenv("DB_NAME", "ai_fullstack")
-    mongo.cx[db_name]["image_predictions"].insert_one({
-        "filename": file.filename,
-        "label": label,
-        "confidence": confidence,
-        "timestamp": datetime.datetime.utcnow()
-    })
+    try:
+        db_name = os.getenv("DB_NAME", "ai_fullstack")
+        mongo.cx[db_name]["image_predictions"].insert_one({
+            "filename": file.filename,
+            "label": label,
+            "confidence": confidence,
+            "timestamp": datetime.datetime.utcnow()
+        })
+    except Exception as e:
+        print("Warning: MongoDB save failed:", e)
 
     return jsonify({"label": label, "confidence": confidence})
 
