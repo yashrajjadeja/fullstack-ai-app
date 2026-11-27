@@ -1,0 +1,39 @@
+# docker-compose.yml  –  runs all three services together
+# Usage: docker compose up --build
+
+version: "3.9"
+
+services:
+
+  # ── MongoDB ───────────────────────────────────────────────
+  mongo:
+    image: mongo:7
+    restart: always
+    volumes:
+      - mongo_data:/data/db
+
+  # ── Flask backend ─────────────────────────────────────────
+  backend:
+    build: ./backend
+    restart: always
+    ports:
+      - "5000:5000"
+    environment:
+      # Uses the mongo service name as host (not localhost)
+      MONGO_URI: mongodb://mongo:27017
+      DB_NAME: ai_fullstack
+      FRONTEND_ORIGIN: http://localhost:8080
+    depends_on:
+      - mongo
+
+  # ── React frontend ────────────────────────────────────────
+  frontend:
+    build: ./frontend
+    restart: always
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+volumes:
+  mongo_data:
